@@ -15,6 +15,27 @@ WG_SERVER_PRIVATE_KEY=$(</home/wg/serverPrivateKey)
 WG_SERVER_PUBLIC_KEY=$(</home/wg/serverPublicKey)
 WG_SERVER_IP=$(curl -s ipinfo.io/ip)
 
+# Detect the VM region from Azure or AWS instance metadata.
+VM_REGION=$(curl -fsS --noproxy '*' -H 'Metadata:true' \
+  'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text' 2>/dev/null || true)
+if [ -z "${VM_REGION}" ]; then
+  AWS_IMDS_TOKEN=$(curl -fsS --noproxy '*' -X PUT \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+    'http://169.254.169.254/latest/api/token' 2>/dev/null || true)
+  if [ -n "${AWS_IMDS_TOKEN}" ]; then
+    VM_REGION=$(curl -fsS --noproxy '*' \
+      -H "X-aws-ec2-metadata-token: ${AWS_IMDS_TOKEN}" \
+      'http://169.254.169.254/latest/meta-data/placement/region' 2>/dev/null || true)
+  fi
+fi
+
+if [ -z "${VM_REGION}" ] || [[ ! "${VM_REGION}" =~ ^[a-zA-Z0-9-]+$ ]]; then
+  echo "Unable to determine a valid VM region from instance metadata" >&2
+  exit 1
+fi
+VM_REGION="${VM_REGION,,}"
+VM_REGION="${VM_REGION//-/}"
+
 # Prepare key storage
 mkdir -p /etc/wireguard/serverKeyMat
 chmod -R 755 /etc/wireguard/serverKeyMat
@@ -102,7 +123,8 @@ for entry in "${clients[@]}"; do
   client_pub="/etc/wireguard/serverKeyMat/client_${name}_public"
   client_psk="/etc/wireguard/serverKeyMat/client_${name}_psk"
 
-  cat > /home/wg/client_${name}.conf << EOF
+  client_config="/home/wg/client_${name}_${VM_REGION}.conf"
+  cat > "${client_config}" << EOF
 [Interface]
 PrivateKey = $(cat "${client_priv}")
 ListenPort = 51820
@@ -119,13 +141,13 @@ PersistentKeepalive = 15
 
 EOF
 
-  chmod 600 /home/wg/client_${name}.conf
-  chown wg:wg /home/wg/client_${name}.conf || true
+  chmod 600 "${client_config}"
+  chown wg:wg "${client_config}" || true
 done
 
 # Optionally print paths of generated client configs
 echo "Generated client configs:"
 for entry in "${clients[@]}"; do
   name="${entry%%:*}"
-  echo "/home/wg/client_${name}.conf"
+  echo "/home/wg/client_${name}_${VM_REGION}.conf"
 done
