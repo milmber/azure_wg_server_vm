@@ -1,0 +1,189 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CloudFormation template to create an EC2-based WireGuard server that mirrors
+  the resources defined in the provided Azure ARM template.
+
+Parameters:
+  DeploymentSSHPublicKey:
+    Type: String
+    Description: SSH public key text that will be written to /home/wg/.ssh/authorized_keys on the instance.
+  DeploymentSourceCIDR:
+    Type: String
+    Default: "PASTE_CIDR_HERE"
+    Description: CIDR block for management access (e.g. 198.51.100.1/32). Used for SSH and WireGuard UDP ingress.
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}\/([0-9]|[1-2][0-9]|3[0-2])$'
+    ConstraintDescription: 'Must be a valid IPv4 CIDR (for example: 198.51.100.1/32).'
+  UbuntuAmiParameter:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id'
+    Description: SSM parameter that points to the Ubuntu 24.04 LTS AMI to use.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    Description: EC2 instance type for the WireGuard server (comparable to Azure Standard_B1ms).
+
+Resources:
+  WireGuardVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/24
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: wireguard-vpc
+
+  WireGuardSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WireGuardVPC
+      CidrBlock: 10.0.0.0/24
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [ 0, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: wireguard-subnet
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: wireguard-igw
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref WireGuardVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  WireGuardRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WireGuardVPC
+      Tags:
+        - Key: Name
+          Value: wireguard-rt
+
+  WireGuardRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref WireGuardRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WireGuardSubnet
+      RouteTableId: !Ref WireGuardRouteTable
+
+  WireGuardSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH (22) and WireGuard UDP (51820) from the specified source
+      VpcId: !Ref WireGuardVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref DeploymentSourceCIDR
+        - IpProtocol: udp
+          FromPort: 51820
+          ToPort: 51820
+          CidrIp: !Ref DeploymentSourceCIDR
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: wireguard-sg
+
+  WireGuardNetworkInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref WireGuardSubnet
+      Description: WireGuard primary network interface
+      GroupSet:
+        - !Ref WireGuardSecurityGroup
+      PrivateIpAddress: 10.0.0.4
+      SourceDestCheck: false
+      Tags:
+        - Key: Name
+          Value: wireguard-eni
+
+  WireGuardInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref UbuntuAmiParameter
+      NetworkInterfaces:
+        - NetworkInterfaceId: !Ref WireGuardNetworkInterface
+          DeviceIndex: 0
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: wireguard-server
+      UserData:
+        Fn::Base64:
+          Fn::Sub: |
+            #!/bin/bash
+            set -xe
+            # Update system packages
+            apt-get update
+            apt-get install -y unattended-upgrades
+            unattended-upgrades --verbose || true
+            DEBIAN_FRONTEND=noninteractive apt-get upgrade -y 2>&1
+            # Enable IPv4 and IPv6 forwarding
+            printf "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\n" > /etc/sysctl.d/99-wg-forwarding.conf
+            sysctl --system 2>&1
+            # Create wg user and install the SSH public key
+            if ! id -u wg >/dev/null 2>&1; then
+              adduser --disabled-password --gecos "" wg
+            fi
+            mkdir -p /home/wg/.ssh
+            echo "${DeploymentSSHPublicKey}" > /home/wg/.ssh/authorized_keys
+            chown -R wg:wg /home/wg/.ssh
+            chmod 700 /home/wg/.ssh
+            chmod 600 /home/wg/.ssh/authorized_keys
+            usermod -aG sudo wg || true
+            # Disable password authentication for SSH
+            sed -i 's/^#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config || true
+            sed -i 's/^PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config || true
+            systemctl restart ssh || service ssh restart || true
+            # Fetch and run the WireGuard setup script from the repo
+            curl -fsSL https://raw.githubusercontent.com/milmber/azure_wg_server_vm/refs/heads/main/src/setup_wireguard.sh -o /tmp/setup_wireguard.sh
+            chmod +x /tmp/setup_wireguard.sh
+            bash /tmp/setup_wireguard.sh
+            # Install QR-code support and clean up package caches
+            apt-get install -y qrencode
+            apt-get autoremove -y
+            apt-get clean
+
+  WireGuardEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: wireguard-eip
+
+  WireGuardEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt WireGuardEIP.AllocationId
+      NetworkInterfaceId: !Ref WireGuardNetworkInterface
+
+Outputs:
+  wgServerUser:
+    Description: Username created on the server
+    Value: wg
+  wgServerPublicIP:
+    Description: Public IP address assigned to the WireGuard server
+    Value: !GetAtt WireGuardEIP.PublicIp
