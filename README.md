@@ -20,7 +20,15 @@ Use the **public** key (`.pub`) as the SSH key input. Use your public IPv4 addre
 
 ## Azure ARM template
 
-You can deploy the template from the Azure portal by creating a Template Spec from `src/wireguard-arm-template.json` and deploying it at subscription scope, or create the VM directly with the Azure CLI. Sign in first with `az login`, then run this from the repository root, replacing the region and source IP as needed:
+Run the deployment helper from the repository root:
+
+```sh
+./src/deploy_wireguard_azure.sh
+```
+
+The helper checks for Azure CLI and signs in with `az login` if needed. It prompts for a public SSH key file (default `~/.ssh/id_rsa.pub`), detects your public IPv4 address to use as the source CIDR default, and lists physical Azure regions available to your account in the UK, US, Europe (including Poland), and South Africa. It omits `southafricawest`, which Azure may report as a physical region but currently rejects for resource-group creation. After you select a region, it prompts for a VM SKU prefix to search (default `Standard_B`) and lists matching sizes with Azure's reported availability restrictions. For the default prefix, the default VM size is `Standard_B1ms`; for other prefixes, the first reported matching size is selected by default. It then deploys `src/wireguard-arm-template.json` and displays the resource group, VM username, and public IP address. Availability can change due to capacity or subscription quotas between the check and deployment.
+
+You can also deploy directly with Azure CLI. Sign in with `az login`, then run this from the repository root, replacing the region, SSH public key, and source IP as needed:
 
 ```sh
 az deployment sub create \
@@ -32,7 +40,7 @@ az deployment sub create \
     Deployment_Source_IP="203.0.113.10/32"
 ```
 
-The template creates a resource group named `rg-wireguard-<region>` (for example, `rg-wireguard-eastus`). The deployment outputs include the VM username and public IP address. To print the public IP from the deployment:
+The template creates a resource group named `rg-wireguard-<region>` (for example, `rg-wireguard-eastus`). To print the VM public IP from the deployment:
 
 ```sh
 az deployment sub show \
@@ -40,8 +48,6 @@ az deployment sub show \
   --query "properties.outputs.wgServerPublicIP.value" \
   --output tsv
 ```
-
-The template creates a resource group named `rg-wireguard-<region>` (for example, `rg-wireguard-eastus`). The deployment outputs include the VM username and public IP address.
 
 ## Azure Terraform
 

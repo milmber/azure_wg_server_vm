@@ -13,6 +13,13 @@
       "metadata": {
         "description": "IP address from which to restrict SSH and WireGuard access to the VM."
       }
+    },
+    "Deployment_VM_Size": {
+      "type": "string",
+      "defaultValue": "Standard_B1ms",
+      "metadata": {
+        "description": "Azure VM size for the WireGuard server."
+      }
     }
   },
   "variables": {
@@ -45,6 +52,9 @@
           },
           "Deployment_Source_IP": {
             "value": "[parameters('Deployment_Source_IP')]"
+          },
+          "Deployment_VM_Size": {
+            "value": "[parameters('Deployment_VM_Size')]"
           }
         },
         "template": {
@@ -63,6 +73,13 @@
               "type": "string",
               "metadata": {
                 "description": "IP Address from which restrict access to the VM."
+              }
+            },
+            "Deployment_VM_Size": {
+              "defaultValue": "Standard_B1ms",
+              "type": "string",
+              "metadata": {
+                "description": "Azure VM size for the WireGuard server."
               }
             }
           },
@@ -172,7 +189,7 @@
               ],
               "properties": {
                 "hardwareProfile": {
-                  "vmSize": "Standard_B1ms"
+                  "vmSize": "[parameters('Deployment_VM_Size')]"
                 },
                 "storageProfile": {
                   "imageReference": {
