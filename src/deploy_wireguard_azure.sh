@@ -252,14 +252,21 @@ deployment_outputs="$(az deployment sub create \
     "Deployment_SSH_PublicKey=$ssh_public_key" \
     "Deployment_Source_IP=$source_ip" \
     "Deployment_VM_Size=$vm_size" \
-  --query "[properties.outputs.resourceGroupName.value, properties.outputs.wgServerUser.value, properties.outputs.wgServerPublicIP.value]" \
-  --output tsv \
+  --query "{resourceGroup: properties.outputs.resourceGroupName.value, sshUser: properties.outputs.wgServerUser.value, publicIP: properties.outputs.wgServerPublicIP.value}" \
+  --output json \
   --only-show-errors)"
-IFS=$'\t' read -r resource_group_name ssh_user public_ip <<< "$deployment_outputs"
-if [[ -z "$resource_group_name" || -z "$ssh_user" || -z "$public_ip" ]]; then
-  echo "Deployment completed without returning the resource group, SSH user, and public IP." >&2
-  exit 1
-fi
+deployment_values="$(python3 -c '
+import json
+import sys
+
+outputs = json.load(sys.stdin)
+keys = ("resourceGroup", "sshUser", "publicIP")
+values = [outputs.get(key) for key in keys]
+if any(not isinstance(value, str) or not value for value in values):
+    sys.exit("Deployment completed without returning the resource group, SSH user, and public IP.")
+print("\t".join(values))
+' <<< "$deployment_outputs")"
+IFS=$'\t' read -r resource_group_name ssh_user public_ip <<< "$deployment_values"
 
 printf 'Resource group: %s\nSSH user: %s\nPublic IP: %s\n' \
   "$resource_group_name" "$ssh_user" "$public_ip"
