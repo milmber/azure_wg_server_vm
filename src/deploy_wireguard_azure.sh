@@ -168,11 +168,11 @@ if [[ ! "$sku_prefix" =~ ^[A-Za-z0-9_]+$ ]]; then
   exit 1
 fi
 
-echo "Checking '$sku_prefix' VM sizes in '$location'..."
+echo "Checking available VM sizes in '$location'..."
 sku_json="$(az vm list-skus \
   --location "$location" \
   --resource-type virtualMachines \
-  --query "[?starts_with(name, '$sku_prefix')].[name, restrictions]" \
+  --query "[?starts_with(name, '$sku_prefix')].[name, restrictions, capabilities]" \
   --output json \
   --only-show-errors)"
 sku_rows="$(python3 -c '
@@ -180,55 +180,54 @@ import json
 import sys
 
 location = sys.argv[1].lower()
-for name, restrictions in json.load(sys.stdin):
-    status = "Available"
-    notes = []
+for name, restrictions, capabilities in json.load(sys.stdin):
+    unavailable = False
     for restriction in restrictions or []:
-        kind = restriction.get("type", "")
-        reason = restriction.get("reasonCode", "Restricted")
         info = restriction.get("restrictionInfo") or {}
         restricted_locations = {
             value.lower()
             for value in ((restriction.get("values") or []) + (info.get("locations") or []))
         }
-        if location not in restricted_locations:
-            continue
-        if kind == "Zone":
-            zones = ", ".join(info.get("zones", []))
-            notes.append(f"zone restricted ({zones}; {reason})" if zones else f"zone restricted ({reason})")
-        else:
-            notes.append(f"unavailable ({reason})")
-    if notes:
-        status = "; ".join(notes)
-    print(f"{name}\t{status}")
+        if location in restricted_locations:
+            unavailable = True
+            break
+    if unavailable:
+        continue
+
+    capability_values = {
+        capability.get("name", "").lower(): capability.get("value", "")
+        for capability in capabilities or []
+    }
+    vcpus = capability_values.get("vcpus")
+    memory_gb = capability_values.get("memorygb")
+    if vcpus and memory_gb:
+        print(f"{name}\t{vcpus}\t{memory_gb}")
 ' "$location" <<< "$sku_json")"
 
+printf "Available VM sizes in %s:\n" "$location"
 listed_skus=()
-while IFS=$'\t' read -r sku availability; do
+while IFS=$'\t' read -r sku vcpus memory_gb; do
   [[ -n "$sku" ]] || continue
-  printf '  %-28s %s\n' "$sku" "$availability"
+  printf '  %-28s %2s vCPU %2s GiB RAM\n' "$sku" "$vcpus" "$memory_gb"
   listed_skus+=("$sku")
 done <<< "$sku_rows"
 
+if (( ${#listed_skus[@]} == 0 )); then
+  echo "Azure returned no available VM sizes with the '$sku_prefix' prefix in this region." >&2
+  exit 1
+fi
+
 default_vm_size=""
 if [[ "$sku_prefix" == "Standard_B" ]]; then
-  default_vm_size="Standard_B1ms"
-  default_sku_found=0
   for sku in "${listed_skus[@]}"; do
-    if [[ "$sku" == "$default_vm_size" ]]; then
-      default_sku_found=1
+    if [[ "$sku" == "Standard_B1ms" ]]; then
+      default_vm_size="$sku"
       break
     fi
   done
-  if (( default_sku_found == 0 )); then
-    printf '  %-28s %s\n' "$default_vm_size" "Not reported by Azure for this region/subscription"
-    listed_skus+=("$default_vm_size")
-  fi
-elif (( ${#listed_skus[@]} > 0 )); then
+fi
+if [[ -z "$default_vm_size" ]]; then
   default_vm_size="${listed_skus[0]}"
-else
-  echo "Azure returned no VM sizes with the '$sku_prefix' prefix in this region." >&2
-  exit 1
 fi
 
 while :; do
