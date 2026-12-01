@@ -6,6 +6,10 @@ if ! command -v az >/dev/null 2>&1; then
   echo "Azure CLI ('az') is required. Install it from https://aka.ms/InstallAzureCLI." >&2
   exit 1
 fi
+if ! command -v scp >/dev/null 2>&1; then
+  echo "OpenSSH 'scp' is required to download the WireGuard client configurations." >&2
+  exit 1
+fi
 
 if ! az account show --only-show-errors >/dev/null 2>&1; then
   echo "You are not signed in to Azure. Starting 'az login'..."
@@ -31,6 +35,15 @@ IFS= read -r ssh_public_key < "$key_file" || true
 ssh_public_key="${ssh_public_key%$'\r'}"
 if [[ ! "$ssh_public_key" =~ ^(ssh-|ecdsa-|sk-) ]] || [[ "$ssh_public_key" != *" "* ]]; then
   echo "The file does not appear to contain a valid SSH public key: $key_file" >&2
+  exit 1
+fi
+
+private_key_default="${key_file%.pub}"
+read -r -p "Private SSH key file [$private_key_default]: " private_key_file
+private_key_file="${private_key_file:-$private_key_default}"
+private_key_file="${private_key_file/#\~/$HOME}"
+if [[ ! -r "$private_key_file" ]]; then
+  echo "Cannot read private SSH key file: $private_key_file" >&2
   exit 1
 fi
 
@@ -231,7 +244,7 @@ done
 
 deployment_name="wireguard-$(date -u +%Y%m%d%H%M%S)"
 echo "Deploying WireGuard resources to '$location' with VM size '$vm_size'..."
-az deployment sub create \
+deployment_outputs="$(az deployment sub create \
   --name "$deployment_name" \
   --location "$location" \
   --template-file "$template_file" \
@@ -239,6 +252,29 @@ az deployment sub create \
     "Deployment_SSH_PublicKey=$ssh_public_key" \
     "Deployment_Source_IP=$source_ip" \
     "Deployment_VM_Size=$vm_size" \
-  --query "{ResourceGroup:properties.outputs.resourceGroupName.value, SSHUser:properties.outputs.wgServerUser.value, PublicIP:properties.outputs.wgServerPublicIP.value}" \
-  --output table \
-  --only-show-errors
+  --query "[properties.outputs.resourceGroupName.value, properties.outputs.wgServerUser.value, properties.outputs.wgServerPublicIP.value]" \
+  --output tsv \
+  --only-show-errors)"
+IFS=$'\t' read -r resource_group_name ssh_user public_ip <<< "$deployment_outputs"
+if [[ -z "$resource_group_name" || -z "$ssh_user" || -z "$public_ip" ]]; then
+  echo "Deployment completed without returning the resource group, SSH user, and public IP." >&2
+  exit 1
+fi
+
+printf 'Resource group: %s\nSSH user: %s\nPublic IP: %s\n' \
+  "$resource_group_name" "$ssh_user" "$public_ip"
+
+client_config_dir="$PWD/client-configs"
+mkdir -p "$client_config_dir"
+chmod 700 "$client_config_dir"
+umask 077
+echo "Downloading WireGuard client configurations to '$client_config_dir'..."
+if ! scp -i "$private_key_file" \
+  -o ConnectTimeout=10 \
+  -o StrictHostKeyChecking=accept-new \
+  "${ssh_user}@${public_ip}:/home/wg/client_*_*.conf" \
+  "$client_config_dir/"; then
+  echo "Failed to download client configurations. Check SSH connectivity and the selected private key." >&2
+  exit 1
+fi
+echo "Client configurations downloaded successfully."
